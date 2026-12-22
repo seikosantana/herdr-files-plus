@@ -296,6 +296,22 @@ export default class Files extends View {
     } catch (e) { notify({ title: "Download failed", body: String(e.message ?? e), level: "error" }); }
   }
 
+  // Pick files on this computer and copy them into a folder of the space (scp for a remote one).
+  async upload(dir, cx) {
+    if (!isWin()) { notify({ title: "Upload", body: "Uploads are supported on Windows only", level: "warning" }); return; }
+    try {
+      const target = await sshTarget(this.on);
+      const dest = dir ? under(this.root, dir) : this.root;
+      const clean = dest.replace(/[\\/]+$/, "");
+      const r = await exec("powershell", [...PS, script("upload.ps1"), target ? clean : clean.replace(/\//g, "\\"), ...(target ? [target] : [])], { timeout: 900000 });
+      if (r.code !== 0) throw new Error(r.stderr.trim() || "upload failed");
+      const out = r.stdout.trim();
+      if (out === "cancelled") return;
+      notify({ title: "Uploaded", body: `${out} → ${dir || this.root.split(/[\\/]/).pop()}`, level: "success", timeout: 4000 });
+      if (this.loadFolder && this.context) { await this.loadFolder(dir || "", this.context); cx?.notify(); }
+    } catch (e) { notify({ title: "Upload failed", body: String(e.message ?? e), level: "error" }); }
+  }
+
   reveal(path) {
     if (this.on || !isWin()) return;
     exec("explorer.exe", ["/select," + under(this.root, path).replace(/\//g, "\\")]).catch(() => {});
@@ -308,7 +324,7 @@ export default class Files extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
-        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMenu(path); })
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMenu(path, entry.dir); })
         .child(entry.dir ? svg(`mods/files-plus/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-plus/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().child(entry.name))
@@ -325,6 +341,7 @@ export default class Files extends View {
     const copy = (label, text) => (_e, cx) => { cx.write_to_clipboard(text); notify({ title: label, body: text, level: "success", timeout: 2500 }); close(); };
     const items = [
       ["Save as… (Downloads)", () => { close(); Files.prototype.download.call({ on: m.on, root: m.root }, m.path); }],
+      ...(m.dir ? [["Upload here…", () => { close(); Files.prototype.upload.call({ on: m.on, root: m.root }, m.path); }]] : []),
       ["Copy full path", copy("Copied full path", m.full)],
       ["Copy relative path", copy("Copied relative path", m.rel)],
       ...(!m.on && m.win ? [["Reveal in Explorer", () => { close(); exec("explorer.exe", ["/select," + m.full.replace(/\//g, "\\")]).catch(() => {}); }]] : []),
@@ -335,11 +352,11 @@ export default class Files extends View {
         .hover(s => s.bg(t.hover)).on_click(run).child(label)));
   }
 
-  openMenu(path) {
+  openMenu(path, dir) {
     const win = isWin(), full0 = under(this.root, path);
     const full = win && !this.on ? full0.replace(/\//g, "\\") : full0;
-    openOverlay({ mod: "files-plus", kind: "popup", width: 210, height: 150,
-      props: { menu: { path, name: path.split("/").pop(), root: this.root, on: this.on, win, full, rel: path } } });
+    openOverlay({ mod: "files-plus", kind: "popup", width: 210, height: 190,
+      props: { menu: { path, name: path.split("/").pop(), root: this.root, on: this.on, win, dir, full, rel: path } } });
   }
 
   render(cx) {
@@ -357,6 +374,7 @@ export default class Files extends View {
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
+        .when(!this.file && Boolean(this.root), el => el.child(div().id("files-up").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click((_e, cx) => { cx.spawn(async cx => { await this.upload("", cx); }); }).child("Upload")))
         .when(Boolean(this.file), el => el
           .child(div().id("files-dl").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click((_e, cx) => { cx.spawn(async () => { await this.download(this.file); }); }).child("Download"))
           .when(!this.on, el => el.child(div().id("files-reveal").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click(() => this.reveal(this.file)).child("Reveal")))))
