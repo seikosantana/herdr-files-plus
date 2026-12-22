@@ -1,6 +1,6 @@
 # herdr-files-plus
 
-A richer **Files** panel for the [Herdr](https://herdr.dev) app: right-click actions, path copying, upload, and drag and drop. It is a clone of Herdr's built-in `files` mod with extras, and works on local folders and on remote machines reached over ssh.
+A richer **Files** panel for the Herdr app: right-click actions, path copying, upload, and drag and drop. It is a clone of Herdr's built-in `files` mod with extras, and works on local folders and on remote machines reached over ssh.
 
 ## Features
 
