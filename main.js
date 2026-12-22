@@ -297,19 +297,54 @@ export default class Files extends View {
   }
 
   // Pick files on this computer and copy them into a folder of the space (scp for a remote one).
-  async upload(dir, cx) {
+  async upload(dir, cx, paths) {
     if (!isWin()) { notify({ title: "Upload", body: "Uploads are supported on Windows only", level: "warning" }); return; }
     try {
       const target = await sshTarget(this.on);
       const dest = dir ? under(this.root, dir) : this.root;
       const clean = dest.replace(/[\\/]+$/, "");
-      const r = await exec("powershell", [...PS, script("upload.ps1"), target ? clean : clean.replace(/\//g, "\\"), ...(target ? [target] : [])], { timeout: 900000 });
+      const r = await exec("powershell", [...PS, script("upload.ps1"), target ? clean : clean.replace(/\//g, "\\"), ...(target ? ["-Target", target] : []), ...(paths?.length ? ["-Files", paths.join("|")] : [])], { timeout: 900000 });
       if (r.code !== 0) throw new Error(r.stderr.trim() || "upload failed");
       const out = r.stdout.trim();
       if (out === "cancelled") return;
       notify({ title: "Uploaded", body: `${out} → ${dir || this.root.split(/[\\/]/).pop()}`, level: "success", timeout: 4000 });
       if (this.loadFolder && this.context) { await this.loadFolder(dir || "", this.context); cx?.notify(); }
     } catch (e) { notify({ title: "Upload failed", body: String(e.message ?? e), level: "error" }); }
+  }
+
+  // One drop can reach a row and the list behind it: the innermost handler runs first, the rest are ignored.
+  dropped(dir, paths, cx) {
+    const now = Date.now();
+    if (this.dropAt && now - this.dropAt < 400) return;
+    this.dropAt = now;
+    if (!paths?.length) return;
+    // Paths already inside this space's folder come from the tree itself: move them. Anything else is an upload.
+    const norm = p => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const root = norm(this.root);
+    if (paths.every(p => norm(p).startsWith(root + "/"))) cx.spawn(async cx => { await this.move(dir, paths, cx); });
+    else cx.spawn(async cx => { await this.upload(dir, cx, paths); });
+  }
+
+  // Move items of this tree into another folder of it (never over an existing name).
+  async move(dir, paths, cx) {
+    try {
+      const dest = (dir ? under(this.root, dir) : this.root).replace(/[\\/]+$/, "");
+      let out;
+      if (this.on) {
+        const r = await exec("mv", ["-n", "--", ...paths, dest], { on: this.on });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || "move failed");
+        out = `moved:${paths.map(p => p.split("/").pop()).join(", ")}|skipped:`;
+      } else {
+        if (!isWin()) throw new Error("Moving is supported on Windows only");
+        const r = await exec("powershell", [...PS, script("move.ps1"), dest.replace(/\//g, "\\"), paths.join("|")], { timeout: 120000 });
+        if (r.code !== 0) throw new Error(r.stderr.trim() || "move failed");
+        out = r.stdout.trim();
+      }
+      const [moved, skipped] = out.split("|").map(x => x.slice(x.indexOf(":") + 1));
+      notify({ title: moved ? "Moved" : "Nothing moved", body: `${moved ? `${moved} → ${dir || "."}` : ""}${skipped ? `${moved ? " · " : ""}skipped (exists, same folder, or inside itself): ${skipped}` : ""}`, level: moved ? "success" : "warning", timeout: 4000 });
+      for (const f of new Set(["", dir || "", ...this.folders])) if (f === "" || this.folders.has(f)) await this.loadFolder(f, this.context);
+      cx?.notify();
+    } catch (e) { notify({ title: "Move failed", body: String(e.message ?? e), level: "error" }); }
   }
 
   reveal(path) {
@@ -324,6 +359,9 @@ export default class Files extends View {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name, open = this.folders.has(path), mark = this.marks[under(this.root, path)];
       out.push(h_flex().id(`file-${path}`).h(28).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => entry.dir ? this.toggle(path, cx) : this.show(path, cx))
+        // Dropping onto a folder uploads into it; onto a file, into the folder that holds it.
+        .on_drop((e, cx) => this.dropped(entry.dir ? path : path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "", e.paths, cx))
+        .drag_paths([isWin() && !this.on ? under(this.root, path).replace(/\//g, "\\") : under(this.root, path)], { on: this.on })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMenu(path, entry.dir); })
         .child(entry.dir ? svg(`mods/files-plus/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
         .child(svg(`mods/files-plus/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
@@ -378,7 +416,7 @@ export default class Files extends View {
         .when(Boolean(this.file), el => el
           .child(div().id("files-dl").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click((_e, cx) => { cx.spawn(async () => { await this.download(this.file); }); }).child("Download"))
           .when(!this.on, el => el.child(div().id("files-reveal").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click(() => this.reveal(this.file)).child("Reveal")))))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).children(this.rows("", 0, [], t))
+      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).on_drop((e, cx) => this.dropped("", e.paths, cx)).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
         .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total")))))
       .when(Boolean(this.file), el => el.child(this.image
