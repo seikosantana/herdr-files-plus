@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, hc, readTextFile, watchFolder, theme, settings, window, props, appHome, notify, openOverlay, closeOverlay } from "herdr";
+import { v_flex, h_flex, Editor, EditorState, InputState, Input } from "gpui-base";
+import { spaces, panes, focused, exec, hc, readTextFile, watchFolder, theme, settings, window, props, appHome, notify, openOverlay, closeOverlay, shared, setShared } from "herdr";
 
 const IMAGES = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico"]);
 const isWin = () => window()?.platform === "windows";
@@ -71,6 +71,13 @@ function location() {
 }
 const key = () => JSON.stringify(location());
 const under = (root, path) => `${root.endsWith("/") ? root : root + "/"}${path}`;
+// A typed source: absolute and ~ paths stay as they are, anything else is inside the panel's folder.
+const resolve = (root, path) => /^(\/|\\|~([\/\\]|$)|[A-Za-z]:)/.test(path) ? path : under(root, path.replace(/^\.[\/\\]/, ""));
+const baseName = path => path.replace(/[\/\\]+$/, "").split(/[\/\\]/).pop();
+// A popup or dialog loses its pending work when it closes, so it hands the job to the panel that opened it.
+const JOB = "files-plus.job";
+const handOff = (owner, on, root, action, ...args) => setShared(JOB, { owner, on, root, action, args });
+const openSaveAs = (owner, on, root, path) => openOverlay({ mod: "files-plus", kind: "dialog", width: 520, props: { saveAs: { owner, on, root, path } } });
 const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", toml: "yaml", jsonc: "json", svelte: "html", vue: "html" };
 const PER_FOLDER = 500, TOTAL = 5000;
 
@@ -102,10 +109,51 @@ async function directory(path, on) {
 export default class Files extends View {
   init(_props, cx) {
     if (props()?.menu) return;
-    this.saved = new Map();
+    if (props()?.saveAs) return this.initSaveAs(cx);
+    this.id = `${Date.now()}-${Math.random()}`;
+    this.saved = new Map(); this.transfers = new Map();
     this.entries = new Map(); this.folders = new Set(); this.pending = new Set(); this.marks = {};
     this.refresh(cx);
-    cx.timer.every(500, cx => this.refreshIfDue(cx));
+    cx.timer.every(500, cx => { this.takeJob(cx); this.pollTransfers(cx); this.refreshIfDue(cx); });
+  }
+
+  // download.ps1 writes "copied total" (bytes) into each running download's progress file.
+  pollTransfers(cx) {
+    if (!this.transfers.size && !this.showedTransfers) return;
+    this.showedTransfers = this.transfers.size > 0;
+    cx.spawn(async cx => {
+      for (const [file, transfer] of this.transfers) {
+        const text = await readTextFile(file).catch(() => null);
+        const [done, total] = (text ?? "").trim().split(" ").map(Number);
+        if (total >= 0) Object.assign(transfer, { done, total });
+      }
+      cx.notify();
+    });
+  }
+
+  transferBars(t) {
+    const size = n => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} kB`;
+    return [...(this.transfers?.values() ?? [])].map(({ name, done, total }) => {
+      const part = total ? Math.min(1, done / total) : 0;
+      return v_flex().flex_none().px(14).py(8).gap(5).border_t(1).border_color(t.border).text_size(11.5)
+        .child(h_flex().gap(8)
+          .child(div().flex_1().min_w(0).truncate().child(name))
+          .child(div().flex_none().text_color(t.dim).child(total ? `${size(done)} of ${size(total)} · ${Math.floor(part * 100)}%` : done ? size(done) : "Starting…")))
+        .child(div().w_full().h(4).rounded(2).bg(t.hover).child(div().h(4).rounded(2).bg(t.accent).w(`${Math.round(part * 1000) / 10}%`)));
+    });
+  }
+
+  takeJob(cx) {
+    const job = shared(JOB);
+    if (job?.owner !== this.id) return;
+    setShared(JOB, null);
+    const { on, root, action, args } = job;
+    // The space may have changed since the menu or dialog opened.
+    const view = on === this.on && root === this.root ? this : Object.assign(Object.create(Files.prototype), { on, root, context: null, transfers: this.transfers });
+    cx.spawn(async cx => {
+      if (action === "upload") await view.upload(args[0], cx);
+      else await view[action](...args);
+    });
   }
 
   refreshIfDue(cx) {
@@ -285,15 +333,60 @@ export default class Files extends View {
     });
   }
 
-  async download(path) {
+  // `dest` is where to save on this computer; without it, Downloads under the source's name.
+  async download(path, dest) {
     if (!isWin()) { notify({ title: "Download", body: "Downloads are supported on Windows only", level: "warning" }); return; }
+    const name = baseName(path);
+    const progress = `${appHome()}/data/files-plus/progress-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`;
+    this.transfers?.set(progress, { name, done: 0, total: 0 });
     try {
       const target = await sshTarget(this.on);
-      if (target) notify({ title: "Downloading " + path.split("/").pop(), body: `from ${this.on}…`, level: "info", timeout: 2500 });
-      const r = await exec("powershell", [...PS, script("download.ps1"), under(this.root, path), ...(target ? [target] : [])], { timeout: 600000 });
+      const r = await exec("powershell", [...PS, script("download.ps1"), resolve(this.root, path), "-Progress", progress, ...(target ? ["-Target", target] : []), ...(dest ? ["-Dest", dest] : [])], { timeout: 3600000 });
       if (r.code !== 0) throw new Error(r.stderr.trim() || "copy failed");
-      notify({ title: "Downloaded " + path.split("/").pop(), body: r.stdout.trim(), level: "success", timeout: 4000 });
+      notify({ title: "Downloaded " + name, body: r.stdout.trim(), level: "success", timeout: 4000 });
     } catch (e) { notify({ title: "Download failed", body: String(e.message ?? e), level: "error" }); }
+    finally { this.transfers?.delete(progress); }
+  }
+
+  // The Save as dialog: this same mod opened with props { saveAs }.
+  initSaveAs(cx) {
+    const { path } = props().saveAs;
+    this.from = InputState.new({ placeholder: "Absolute path, or relative to the panel's folder", value: path });
+    this.to = InputState.new({ placeholder: "Downloads", value: path ? baseName(path) : "" });
+    for (const field of [this.from, this.to]) field.on("submit", () => this.submitSaveAs());
+    const first = path ? this.to : this.from;
+    if (path) this.to.set_selected_range({ start: 0, end: baseName(path).length });
+    first.focus();
+    cx.timer.after(600, () => first.focus());
+  }
+
+  submitSaveAs() {
+    const { saveAs: { owner, on, root }, overlay } = props();
+    const from = this.from.value().trim(), to = this.to.value().trim();
+    if (!from) { this.from.focus(); return; }
+    handOff(owner, on, root, "download", from, to);
+    closeOverlay(overlay);
+  }
+
+  saveAsDialog(t) {
+    const { on, root } = props().saveAs;
+    const label = text => div().pt(14).pb(6).text_size(11.5).text_color(t.dim).child(text);
+    const field = state => Input.new(state).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground);
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).cursor_pointer()
+      .hover(s => s.opacity(0.88)).on_click(action).child(text);
+    return v_flex().id("files-save-as").w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .child(div().text_size(15).font_semibold().child("Save as"))
+      .child(label(`File or folder ${on ? `on ${on}` : "on this computer"}`))
+      .child(field(this.from))
+      .child(div().pt(6).text_size(11.5).text_color(t.dim).truncate().child(`Relative to ${root ?? "the panel's folder"}`))
+      .child(label("Save to, on this computer"))
+      .child(field(this.to))
+      .child(div().pt(6).text_size(11.5).text_color(t.dim).child("Absolute, ~ or relative to Downloads. End with \\ to save into a folder. Nothing is overwritten."))
+      .child(h_flex().pt(18).gap(8).justify_end()
+        .child(button("fs-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+        .child(button("fs-save", "Save", true, () => this.submitSaveAs())));
   }
 
   // Pick files on this computer and copy them into a folder of the space (scp for a remote one).
@@ -378,11 +471,12 @@ export default class Files extends View {
     const close = () => closeOverlay(props().overlay);
     const copy = (label, text) => (_e, cx) => { cx.write_to_clipboard(text); notify({ title: label, body: text, level: "success", timeout: 2500 }); close(); };
     const items = [
-      ["Save as… (Downloads)", () => { close(); Files.prototype.download.call({ on: m.on, root: m.root }, m.path); }],
-      ...(m.dir ? [["Upload here…", () => { close(); Files.prototype.upload.call({ on: m.on, root: m.root }, m.path); }]] : []),
+      ["Download", () => { handOff(m.owner, m.on, m.root, "download", m.path); close(); }],
+      ["Save as…", () => { close(); openSaveAs(m.owner, m.on, m.root, m.path); }],
+      ...(m.dir ? [["Upload here…", () => { handOff(m.owner, m.on, m.root, "upload", m.path); close(); }]] : []),
       ["Copy full path", copy("Copied full path", m.full)],
       ["Copy relative path", copy("Copied relative path", m.rel)],
-      ...(!m.on && m.win ? [["Reveal in Explorer", () => { close(); exec("explorer.exe", ["/select," + m.full.replace(/\//g, "\\")]).catch(() => {}); }]] : []),
+      ...(!m.on && m.win ? [["Reveal in Explorer", () => { handOff(m.owner, m.on, m.root, "reveal", m.path); close(); }]] : []),
     ];
     return v_flex().w_full().p(5).bg(t.popover).text_size(12.8).text_color(t.foreground)
       .child(div().px(8).pt(4).pb(6).text_size(11).text_color(t.dim).truncate().child(m.name))
@@ -393,12 +487,13 @@ export default class Files extends View {
   openMenu(path, dir) {
     const win = isWin(), full0 = under(this.root, path);
     const full = win && !this.on ? full0.replace(/\//g, "\\") : full0;
-    openOverlay({ mod: "files-plus", kind: "popup", width: 210, height: 190,
-      props: { menu: { path, name: path.split("/").pop(), root: this.root, on: this.on, win, dir, full, rel: path } } });
+    openOverlay({ mod: "files-plus", kind: "popup", width: 210, height: 220,
+      props: { menu: { owner: this.id, path, name: path.split("/").pop(), root: this.root, on: this.on, win, dir, full, rel: path } } });
   }
 
   render(cx) {
     if (props()?.menu) return this.menu(theme());
+    if (props()?.saveAs) return this.saveAsDialog(theme());
     if (key() !== this.context?.key) this.refresh(cx);
     else this.refreshIfDue(cx);
     const t = theme();
@@ -412,9 +507,11 @@ export default class Files extends View {
         .when(Boolean(this.file), el => el.child(div().id("files-back").w(20).cursor_pointer().text_color(t.muted).on_click((_e, cx) => { this.show(null); cx.notify(); }).child("←")))
         .child((bare ? div().font_medium() : div().font_semibold()).child("Files"))
         .child(div().flex_1().min_w(0).truncate().text_right().text_size(bare ? 12.5 : 12).text_color(t.dim).child(this.file ?? this.root?.split(/[\\/]/).pop() ?? ""))
-        .when(!this.file && Boolean(this.root), el => el.child(div().id("files-up").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click((_e, cx) => { cx.spawn(async cx => { await this.upload("", cx); }); }).child("Upload")))
+        .when(!this.file && Boolean(this.root), el => el.child(div().id("files-save").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click(() => openSaveAs(this.id, this.on, this.root, "")).child("Save as")))
+      .when(!this.file && Boolean(this.root), el => el.child(div().id("files-up").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click((_e, cx) => { cx.spawn(async cx => { await this.upload("", cx); }); }).child("Upload")))
         .when(Boolean(this.file), el => el
           .child(div().id("files-dl").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click((_e, cx) => { cx.spawn(async () => { await this.download(this.file); }); }).child("Download"))
+          .child(div().id("files-save-file").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click(() => openSaveAs(this.id, this.on, this.root, this.file)).child("Save as"))
           .when(!this.on, el => el.child(div().id("files-reveal").px(6).cursor_pointer().text_color(t.muted).hover(s => s.text_color(t.foreground)).on_click(() => this.reveal(this.file)).child("Reveal")))))
       .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().p(6).on_drop((e, cx) => this.dropped("", e.paths, cx)).children(this.rows("", 0, [], t))
         .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.dim).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
@@ -423,6 +520,7 @@ export default class Files extends View {
         ? div().id("files-image").flex_1().min_h(0).p(12).flex().items_center().justify_center().overflow_hidden().child(image(this.image).max_w_full().max_h_full())
         : this.code
         ? Editor.new(this.code).font_family(font.font_family).text_size(font.font_size).flex_1().min_h(0)
-        : div().p(12).text_color(t.dim).child(this.fileError || (this.imageLoading ? "Loading image…" : "Loading file…"))));
+        : div().p(12).text_color(t.dim).child(this.fileError || (this.imageLoading ? "Loading image…" : "Loading file…"))))
+      .children(this.transferBars(t));
   }
 }

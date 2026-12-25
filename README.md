@@ -6,7 +6,9 @@ A richer **Files** panel for the Herdr app: right-click actions, path copying, u
 
 | | |
 |---|---|
-| **Right-click menu** | On any file or folder: *Save as… (Downloads)*, *Copy full path*, *Copy relative path*, *Reveal in Explorer* (local files on Windows) |
+| **Right-click menu** | On any file or folder: *Download*, *Save as…*, *Copy full path*, *Copy relative path*, *Reveal in Explorer* (local files on Windows) |
+| **Save as** | Header button or right-click → *Save as…*. Type the source (absolute, or relative to the panel's folder, on the space's machine) and where to save it on this computer (absolute, `~`, or relative to Downloads) |
+| **Progress** | Downloads from a remote machine show a bar at the bottom of the panel with the size copied, the total and the percentage |
 | **Upload** | The **Upload** button in the panel header opens a file picker. Right-click a folder → *Upload here…* to target it |
 | **Drag and drop in** | Drop files or folders from Explorer onto the list (current folder), onto a folder (that folder), or onto a file (the folder that holds it) |
 | **Drag and drop to move** | Drag a row onto a folder in the tree to move it there |
